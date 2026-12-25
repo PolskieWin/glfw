@@ -58,8 +58,8 @@
 #define GLFW_ANDROID_EVENT_TYPE_MOUSE_SCROLL 5
 #define GLFW_ANDROID_EVENT_TYPE_JOYSTICK_STATE 6
 
-#define FLAG_MOUSE_POS (1 >> 0)
-#define FLAG_APP_FOCUS (1 >> 1)
+#define FLAG_MOUSE_POS (1 << 0)
+#define FLAG_APP_FOCUS (1 << 1)
 
 static _GLFWwindow *surfaceOwner = NULL;
 static _Atomic GLFWbool surfaceDestroyed = true;
@@ -68,6 +68,8 @@ static _Atomic GLFWbool ownedByVulkan = false;
 static _Atomic GLFWbool surfaceInUse = false;
 static struct ANativeWindow* nativeWindow = NULL;
 static _Atomic uint32_t update_flags = 0;
+static int s_glfw_window_w = 0;
+static int s_glfw_window_h = 0;
 
 const char* clipboard_string = NULL;
 jobject clipboard_string_ref = NULL;
@@ -790,20 +792,45 @@ GLFWbool _glfwWindowVisibleAndroid(_GLFWwindow* window)
     return window->android.visible;
 }
 
+static void syncWindowDimensionsLocked(_GLFWwindow* window, int width, int height) {
+    if (!window || width <= 0 || height <= 0) return;
+    window->android.width = width;
+    window->android.height = height;
+    __atomic_store_n(&s_glfw_window_w, width, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_glfw_window_h, height, __ATOMIC_RELEASE);
+    if (window->callbacks.size != NULL && window->callbacks.fbsize != NULL) {
+        window->android.pendingSizeNotify = GLFW_FALSE;
+    } else {
+        window->android.pendingSizeNotify = GLFW_TRUE;
+    }
+    _glfwInputWindowSize(window, width, height);
+    _glfwInputFramebufferSize(window, width, height);
+}
+
 void updateNativeWindowDimensions(_GLFWwindow* window) {
+    if (!window || !nativeWindow) return;
     // This is incredibly cringe, but...
     // When we set W/H in the buffer geometry to 0,0, we reset the ANW to its default dimensions
     // Therefore, we also don't change its dimensions (which breaks vulkan swapchains)
     ANativeWindow_setBuffersGeometry(nativeWindow, 0, 0, window->android.visualId);
     int width = ANativeWindow_getWidth(nativeWindow);
     int height = ANativeWindow_getHeight(nativeWindow);
+    if (!ownedByVulkan && window->android.mode == GLFW_ANDROID_WINDOW_MODE_SURFACE
+            && window->context.egl.surface != EGL_NO_SURFACE
+            && _glfw.egl.display != EGL_NO_DISPLAY
+            && _glfw.egl.QuerySurface != NULL) {
+        EGLint eglW = 0, eglH = 0;
+        if (_glfw.egl.QuerySurface(_glfw.egl.display, window->context.egl.surface, EGL_WIDTH, &eglW)
+                && _glfw.egl.QuerySurface(_glfw.egl.display, window->context.egl.surface, EGL_HEIGHT, &eglH)
+                && eglW > 0 && eglH > 0) {
+            width = eglW;
+            height = eglH;
+        }
+    }
+    if (width <= 0 || height <= 0) return;
     LOGI("Update window dimensions: %i %i", width, height);
-    window->android.width = width;
-    window->android.height = height;
     surfaceUpdated = false;
-
-    _glfwInputWindowSize(window, width, height);
-    _glfwInputFramebufferSize(window, width, height);
+    syncWindowDimensionsLocked(window, width, height);
 }
 
 void _glfwPollEventsAndroid(void)
@@ -812,6 +839,12 @@ void _glfwPollEventsAndroid(void)
     _input_queue_dequeue(&input_queue, android_dequeue_event);
     if(((surfaceOwner && surfaceOwner->android.mode == GLFW_ANDROID_WINDOW_MODE_SURFACE) || ownedByVulkan) && surfaceUpdated) {
         updateNativeWindowDimensions(surfaceOwner);
+    }
+    if (surfaceOwner != NULL && surfaceOwner->android.pendingSizeNotify
+            && surfaceOwner->android.width > 0 && surfaceOwner->android.height > 0) {
+        surfaceOwner->android.pendingSizeNotify = GLFW_FALSE;
+        _glfwInputWindowSize(surfaceOwner, surfaceOwner->android.width, surfaceOwner->android.height);
+        _glfwInputFramebufferSize(surfaceOwner, surfaceOwner->android.width, surfaceOwner->android.height);
     }
 }
 
@@ -1037,6 +1070,45 @@ EGLSurface _glfwManageEglSurfaceAndroid(_GLFWwindow* window) {
             pthread_mutex_unlock(&nw_egl_mutex);
             surfaceInUse = false;
         }
+    } else if (currentMode == GLFW_ANDROID_WINDOW_MODE_SURFACE && surfaceUpdated && nativeWindow != NULL) {
+        ANativeWindow_setBuffersGeometry(nativeWindow, 0, 0, window->android.visualId);
+        int anwW = ANativeWindow_getWidth(nativeWindow);
+        int anwH = ANativeWindow_getHeight(nativeWindow);
+        EGLint eglW = 0, eglH = 0;
+        if (_glfw.egl.QuerySurface != NULL && window->context.egl.surface != EGL_NO_SURFACE) {
+            _glfw.egl.QuerySurface(_glfw.egl.display, window->context.egl.surface, EGL_WIDTH, &eglW);
+            _glfw.egl.QuerySurface(_glfw.egl.display, window->context.egl.surface, EGL_HEIGHT, &eglH);
+        }
+        if (anwW > 0 && anwH > 0 && (anwW != eglW || anwH != eglH
+                || anwW != window->android.width || anwH != window->android.height)) {
+            EGLSurface oldSurface = window->context.egl.surface;
+            eglMakeCurrent(_glfw.egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            if (oldSurface != EGL_NO_SURFACE) {
+                eglDestroySurface(_glfw.egl.display, oldSurface);
+            }
+            EGLSurface recreated = eglCreateWindowSurface(_glfw.egl.display, window->context.egl.config, nativeWindow, NULL);
+            window->context.egl.surface = recreated;
+            int finalW = anwW, finalH = anwH;
+            if (recreated != EGL_NO_SURFACE && _glfw.egl.QuerySurface != NULL) {
+                EGLint newW = 0, newH = 0;
+                if (_glfw.egl.QuerySurface(_glfw.egl.display, recreated, EGL_WIDTH, &newW)
+                        && _glfw.egl.QuerySurface(_glfw.egl.display, recreated, EGL_HEIGHT, &newH)
+                        && newW > 0 && newH > 0) {
+                    finalW = newW;
+                    finalH = newH;
+                }
+            }
+            surfaceUpdated = false;
+            syncWindowDimensionsLocked(window, finalW, finalH);
+            return recreated;
+        }
+        surfaceUpdated = false;
+        if (eglW > 0 && eglH > 0) {
+            syncWindowDimensionsLocked(window, eglW, eglH);
+        } else if (anwW > 0 && anwH > 0) {
+            syncWindowDimensionsLocked(window, anwW, anwH);
+        }
+        return window->context.egl.surface;
     } else {
         return window->context.egl.surface;
     }
@@ -1060,6 +1132,19 @@ EGLSurface _glfwManageEglSurfaceAndroid(_GLFWwindow* window) {
             updateNativeWindowDimensions(window);
             surfaceInUse = true;
             newSurface = eglCreateWindowSurface(display, config, nativeWindow, NULL);
+            if (newSurface != EGL_NO_SURFACE && _glfw.egl.QuerySurface != NULL) {
+                EGLint eglW = 0, eglH = 0;
+                if (_glfw.egl.QuerySurface(display, newSurface, EGL_WIDTH, &eglW)
+                        && _glfw.egl.QuerySurface(display, newSurface, EGL_HEIGHT, &eglH)
+                        && eglW > 0 && eglH > 0) {
+                    if (eglW != window->android.width || eglH != window->android.height) {
+                        syncWindowDimensionsLocked(window, eglW, eglH);
+                    }
+                    if (window->callbacks.size == NULL || window->callbacks.fbsize == NULL) {
+                        window->android.pendingSizeNotify = GLFW_TRUE;
+                    }
+                }
+            }
         } break;
         default:
             abort();
@@ -1426,6 +1511,16 @@ Java_git_artdeell_dnbootstrap_glfw_GLFW_nativeSurfaceDestroyed(JNIEnv *env,
 
 }
 
+
+JNIEXPORT jlong JNICALL
+Java_git_artdeell_dnbootstrap_glfw_GLFW_nativeGetWindowSizePacked(JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    int w = __atomic_load_n(&s_glfw_window_w, __ATOMIC_ACQUIRE);
+    int h = __atomic_load_n(&s_glfw_window_h, __ATOMIC_ACQUIRE);
+    if (w <= 0 || h <= 0) return 0L;
+    return (((jlong)(uint32_t)w) << 32) | ((jlong)(uint32_t)h);
+}
 
 JNIEXPORT void JNICALL
 Java_git_artdeell_dnbootstrap_glfw_GLFW_sendMousePosition0__DD(JNIEnv *env, jclass clazz,

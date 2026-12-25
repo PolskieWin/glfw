@@ -1091,6 +1091,11 @@ GLFWAPI GLFWwindowsizefun glfwSetWindowSizeCallback(GLFWwindow* handle,
     _GLFWwindow* window = (_GLFWwindow*) handle;
     assert(window != NULL);
 
+#if defined(_GLFW_ANDROID)
+    if (cbfun != NULL && window->android.width > 0 && window->android.height > 0)
+        window->android.pendingSizeNotify = GLFW_TRUE;
+#endif
+
     _GLFW_SWAP(GLFWwindowsizefun, window->callbacks.size, cbfun);
     return cbfun;
 }
@@ -1162,6 +1167,11 @@ GLFWAPI GLFWframebuffersizefun glfwSetFramebufferSizeCallback(GLFWwindow* handle
 
     _GLFWwindow* window = (_GLFWwindow*) handle;
     assert(window != NULL);
+
+#if defined(_GLFW_ANDROID)
+    if (cbfun != NULL && window->android.width > 0 && window->android.height > 0)
+        window->android.pendingSizeNotify = GLFW_TRUE;
+#endif
 
     _GLFW_SWAP(GLFWframebuffersizefun, window->callbacks.fbsize, cbfun);
     return cbfun;

@@ -97,6 +97,7 @@ typedef struct _GLFWwindowAndroid
     float           opacity;
     int             mode;
     EGLint          visualId;
+    GLFWbool        pendingSizeNotify;
 } _GLFWwindowAndroid;
 
 // Android-specific per-monitor data

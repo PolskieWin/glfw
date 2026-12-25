@@ -491,6 +491,8 @@ GLFWbool _glfwInitEGL(void)
             _glfw.egl.GetProcAddress("eglSwapInterval");
     _glfw.egl.QueryString = (PFN_eglQueryString)
             _glfw.egl.GetProcAddress("eglQueryString");
+    _glfw.egl.QuerySurface = (PFN_eglQuerySurface)
+            _glfw.egl.GetProcAddress("eglQuerySurface");
 
     if (!_glfw.egl.GetConfigAttrib ||
         !_glfw.egl.GetConfigs ||
